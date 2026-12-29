@@ -60,6 +60,7 @@ def syntax_check():
 
 
 def collect_files():
+    """Collect release files using normalized POSIX paths."""
     found = []
 
     for dirpath, dirnames, filenames in os.walk(ROOT):
@@ -77,9 +78,12 @@ def collect_files():
             if name.endswith(".py") and "__pycache__" in dirpath:
                 continue
 
+            absolute_path = os.path.join(dirpath, name)
+
+            # Always use forward slashes in release paths.
             rel = os.path.relpath(
-                os.path.join(dirpath, name), ROOT
-            )
+                absolute_path, ROOT
+            ).replace("\\", "/")
 
             found.append(rel)
 
@@ -92,8 +96,8 @@ def stage(files):
         shutil.rmtree(STAGING)
 
     for rel in files:
-        src = os.path.join(ROOT, rel)
-        dst = os.path.join(STAGING, rel)
+        src = os.path.join(ROOT, *rel.split("/"))
+        dst = os.path.join(STAGING, *rel.split("/"))
 
         os.makedirs(os.path.dirname(dst), exist_ok=True)
 
@@ -106,10 +110,10 @@ def stage(files):
             content = None
 
         if content is not None and b"\0" not in raw:
-            # Normalize all text files to LF line endings.
+            # Normalize all text files to LF.
             content = content.replace("\r\n", "\n").replace("\r", "\n")
 
-            # Preserve whitespace cleanup for web files.
+            # Clean web file trailing whitespace.
             if os.path.splitext(rel)[1] in TIDY_EXTENSIONS:
                 content = "\n".join(
                     line.rstrip() for line in content.splitlines()
@@ -119,8 +123,8 @@ def stage(files):
                 dst, "w", encoding="utf-8", newline="\n"
             ) as fout:
                 fout.write(content)
+
         else:
-            # Keep binary files unchanged.
             shutil.copyfile(src, dst)
 
 
@@ -135,6 +139,7 @@ def sha256_of(path):
 
 
 def write_metadata(version, files):
+    """Write deterministic build metadata and manifest."""
     info = {
         "name": "kathavan-api",
         "version": version,
@@ -152,7 +157,9 @@ def write_metadata(version, files):
 
     manifest = {
         "files": {
-            rel: sha256_of(os.path.join(STAGING, rel))
+            rel: sha256_of(
+                os.path.join(STAGING, *rel.split("/"))
+            )
             for rel in sorted(files)
         }
     }
@@ -168,6 +175,7 @@ def write_metadata(version, files):
 
 
 def make_tarball(version, files):
+    """Create a deterministic tar.gz release."""
     os.makedirs(DIST, exist_ok=True)
 
     prefix = f"kathavan-api-{version}"
@@ -180,16 +188,19 @@ def make_tarball(version, files):
         mode="w",
         format=tarfile.USTAR_FORMAT,
     ) as tar:
-        for rel in sorted(
+
+        release_files = sorted(
             files + ["BUILD-INFO.json", "MANIFEST.json"]
-        ):
-            path = os.path.join(STAGING, rel)
+        )
+
+        for rel in release_files:
+            path = os.path.join(STAGING, *rel.split("/"))
 
             with open(path, "rb") as f:
                 content = f.read()
 
             info = tarfile.TarInfo(
-                name=f"{prefix}/{rel.replace(os.sep, '/')}"
+                name=f"{prefix}/{rel}"
             )
 
             info.size = len(content)
@@ -234,3 +245,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
