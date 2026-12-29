@@ -1,33 +1,39 @@
+
+
 #!/usr/bin/env python3
-"""Build the kathavan-api release artefact.
+"""Build a reproducible kathavan-api release artefact."""
 
-Usage (from the repository root):
-
-    python build.py
-
-Output:
-
-    dist/kathavan-api-<version>.tar.gz
-
-The servers unpack this file into /opt/kathavan-api/releases/<version>/ and the
-deploy script points /opt/kathavan-api/current at it.
-"""
-import compileall
-import datetime
-import getpass
+import gzip
 import hashlib
+import io
 import json
 import os
-import platform
 import shutil
 import sys
 import tarfile
-import uuid
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(ROOT, "dist")
 STAGING = os.path.join(ROOT, "build", "staging")
-SKIP_DIRS = {".git", "dist", "build"}
+
+SKIP_DIRS = {
+    ".git",
+    ".github",
+    "dist",
+    "build",
+    ".repro-tmp",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".idea",
+    ".vscode",
+}
+
+SKIP_FILES = {
+    ".gitignore",
+    "local-overrides.json",
+}
+
 TIDY_EXTENSIONS = {".html", ".css", ".js"}
 
 
@@ -37,42 +43,82 @@ def read_version():
 
 
 def syntax_check():
-    # Fail early if any module has a syntax error.
-    ok = compileall.compile_dir(os.path.join(ROOT, "src"), quiet=1)
-    if not ok:
-        sys.exit("build: syntax errors found, stopping")
+    """Check Python syntax without generating .pyc files."""
+    src_dir = os.path.join(ROOT, "src")
+
+    for dirpath, dirnames, filenames in os.walk(src_dir):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in SKIP_DIRS
+        )
+
+        for name in sorted(filenames):
+            if name.endswith(".py"):
+                path = os.path.join(dirpath, name)
+
+                with open(path, "rb") as f:
+                    source = f.read()
+
+                compile(source, path, "exec")
 
 
 def collect_files():
-    found = set()
+    found = []
+
     for dirpath, dirnames, filenames in os.walk(ROOT):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-        for name in filenames:
-            found.add(os.path.relpath(os.path.join(dirpath, name), ROOT))
-    return found
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in SKIP_DIRS
+        )
+
+        for name in sorted(filenames):
+            if name in SKIP_FILES:
+                continue
+
+            if name.endswith(".pyc"):
+                continue
+
+            if name.endswith(".py") and "__pycache__" in dirpath:
+                continue
+
+            rel = os.path.relpath(
+                os.path.join(dirpath, name), ROOT
+            )
+
+            found.append(rel)
+
+    return sorted(found)
 
 
 def stage(files):
     if os.path.exists(STAGING):
         shutil.rmtree(STAGING)
+
     for rel in files:
         src = os.path.join(ROOT, rel)
         dst = os.path.join(STAGING, rel)
+
         os.makedirs(os.path.dirname(dst), exist_ok=True)
+
         if os.path.splitext(rel)[1] in TIDY_EXTENSIONS:
-            # Tidy front-end files: drop trailing spaces at the end of lines.
-            with open(src, encoding="utf-8") as fin, open(dst, "w", encoding="utf-8") as fout:
-                for line in fin:
-                    fout.write(line.rstrip() + "\n")
+            with open(src, encoding="utf-8", newline=None) as fin:
+                content = fin.read()
+
+            content = "\n".join(
+                line.rstrip() for line in content.splitlines()
+            ) + "\n"
+
+            with open(dst, "w", encoding="utf-8", newline="\n") as fout:
+                fout.write(content)
         else:
-            shutil.copy2(src, dst)
+            shutil.copyfile(src, dst)
 
 
 def sha256_of(path):
     h = hashlib.sha256()
+
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
+
     return h.hexdigest()
 
 
@@ -80,36 +126,96 @@ def write_metadata(version, files):
     info = {
         "name": "kathavan-api",
         "version": version,
-        "built_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-        "build_id": str(uuid.uuid4()),
-        "builder": f"{getpass.getuser()}@{platform.node()}",
-        "python": sys.version,
-        "source_root": ROOT,
+        "reproducible": True,
     }
-    with open(os.path.join(STAGING, "BUILD-INFO.json"), "w", encoding="utf-8") as f:
-        json.dump(info, f, indent=2)
-    manifest = {"files": {rel: sha256_of(os.path.join(STAGING, rel)) for rel in files}}
-    with open(os.path.join(STAGING, "MANIFEST.json"), "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
+
+    with open(
+        os.path.join(STAGING, "BUILD-INFO.json"),
+        "w",
+        encoding="utf-8",
+        newline="\n",
+    ) as f:
+        json.dump(info, f, indent=2, sort_keys=True)
+        f.write("\n")
+
+    manifest = {
+        "files": {
+            rel: sha256_of(os.path.join(STAGING, rel))
+            for rel in sorted(files)
+        }
+    }
+
+    with open(
+        os.path.join(STAGING, "MANIFEST.json"),
+        "w",
+        encoding="utf-8",
+        newline="\n",
+    ) as f:
+        json.dump(manifest, f, indent=2, sort_keys=True)
+        f.write("\n")
 
 
 def make_tarball(version, files):
     os.makedirs(DIST, exist_ok=True)
+
     prefix = f"kathavan-api-{version}"
     out = os.path.join(DIST, prefix + ".tar.gz")
-    with tarfile.open(out, "w:gz") as tar:
-        for rel in list(files) + ["BUILD-INFO.json", "MANIFEST.json"]:
-            tar.add(os.path.join(STAGING, rel), arcname=os.path.join(prefix, rel))
+
+    buffer = io.BytesIO()
+
+    with tarfile.open(
+        fileobj=buffer,
+        mode="w",
+        format=tarfile.USTAR_FORMAT,
+    ) as tar:
+        for rel in sorted(
+            files + ["BUILD-INFO.json", "MANIFEST.json"]
+        ):
+            path = os.path.join(STAGING, rel)
+
+            with open(path, "rb") as f:
+                content = f.read()
+
+            info = tarfile.TarInfo(
+                name=f"{prefix}/{rel.replace(os.sep, '/')}"
+            )
+
+            info.size = len(content)
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.mode = 0o644
+
+            tar.addfile(info, io.BytesIO(content))
+
+    with open(out, "wb") as raw:
+        with gzip.GzipFile(
+            filename="",
+            mode="wb",
+            fileobj=raw,
+            mtime=0,
+            compresslevel=9,
+        ) as gz:
+            gz.write(buffer.getvalue())
+
     return out
 
 
 def main():
     version = read_version()
+
     syntax_check()
+
     files = collect_files()
+
     stage(files)
+
     write_metadata(version, files)
+
     out = make_tarball(version, files)
+
     print(f"built {os.path.relpath(out, ROOT)}")
     print(f"sha256 {sha256_of(out)}")
 
