@@ -1,5 +1,4 @@
 
-
 #!/usr/bin/env python3
 """Build a reproducible kathavan-api release artefact."""
 
@@ -9,7 +8,6 @@ import io
 import json
 import os
 import shutil
-import sys
 import tarfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -89,6 +87,7 @@ def collect_files():
 
 
 def stage(files):
+    """Stage files with normalized text line endings."""
     if os.path.exists(STAGING):
         shutil.rmtree(STAGING)
 
@@ -98,17 +97,30 @@ def stage(files):
 
         os.makedirs(os.path.dirname(dst), exist_ok=True)
 
-        if os.path.splitext(rel)[1] in TIDY_EXTENSIONS:
-            with open(src, encoding="utf-8", newline=None) as fin:
-                content = fin.read()
+        with open(src, "rb") as f:
+            raw = f.read()
 
-            content = "\n".join(
-                line.rstrip() for line in content.splitlines()
-            ) + "\n"
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            content = None
 
-            with open(dst, "w", encoding="utf-8", newline="\n") as fout:
+        if content is not None and b"\0" not in raw:
+            # Normalize all text files to LF line endings.
+            content = content.replace("\r\n", "\n").replace("\r", "\n")
+
+            # Preserve whitespace cleanup for web files.
+            if os.path.splitext(rel)[1] in TIDY_EXTENSIONS:
+                content = "\n".join(
+                    line.rstrip() for line in content.splitlines()
+                ) + "\n"
+
+            with open(
+                dst, "w", encoding="utf-8", newline="\n"
+            ) as fout:
                 fout.write(content)
         else:
+            # Keep binary files unchanged.
             shutil.copyfile(src, dst)
 
 
